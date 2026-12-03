@@ -1,0 +1,148 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# A股策略研究的默认编排。
+#
+#   · 行情由容器自己从在线数据源同步，不依赖任何外部行情软件
+#   · 数据放 Docker 命名卷，避开绑定挂载的宿主 uid 与文件共享层问题
+#   · 策略 worker token 首次启动自动生成，用户无需任何手工步骤
+#
+# 用法：
+#   export AQUEST_IMAGE=<你的镜像标签>
+#   docker compose -f docker-compose.yml up -d
+#
+# 想自己管理数据目录（便于备份/迁移）就叠加绑定挂载覆盖文件，
+# 见 docker-compose.bind.yml。
+#
+
+name: aquest
+
+services:
+  db-credentials:
+    image: ${AQUEST_IMAGE:?请设置 AQUEST_IMAGE 为已发布的镜像标签}
+    user: "0:0"
+    env_file:
+      - path: .env.postgres
+        required: false
+    volumes:
+      - aquest-postgres-credentials:/run/aquest-db
+    entrypoint: ["python", "-c"]
+    command:
+      - |
+        import os, secrets
+        from pathlib import Path
+        path = Path("/run/aquest-db/password")
+        if not path.exists():
+            temp = path.with_suffix(".tmp")
+            temp.write_text(os.getenv("AQUEST_POSTGRES_PASSWORD") or secrets.token_hex(24))
+            temp.chmod(0o444)
+            temp.replace(path)
+
+  postgres:
+    image: postgres:19.0-alpine
+    depends_on:
+      db-credentials:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_DB: aquest
+      POSTGRES_USER: aquest
+      POSTGRES_PASSWORD_FILE: /run/aquest-db/password
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "aquest", "-d", "aquest"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - aquest-postgres:/var/lib/postgresql
+      - aquest-postgres-credentials:/run/aquest-db:ro
+    restart: unless-stopped
+
+  backend:
+    image: ${AQUEST_IMAGE:?请设置 AQUEST_IMAGE 为已发布的镜像标签}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 构建期 PyPI 源，只在重建镜像时用；不设就走官方源。见 Dockerfile。
+        PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.org/simple}"
+    env_file:
+      - path: .env.postgres
+        required: false
+    environment:
+      PYTHONUNBUFFERED: "1"
+      AQUEST_DATA_DIR: /data/market
+      AQUEST_POSTGRES_PASSWORD_FILE: /run/aquest-db/password
+      AQUEST_AUTO_SYNC_ENABLED: "${AQUEST_AUTO_SYNC_ENABLED:-1}"
+      # 重研触发周期：增量任务与页面「待重算」预估必须读到同一组设置。
+      AQUEST_POOL_NO_STRATEGY_RECHECK_DAYS: "${AQUEST_POOL_NO_STRATEGY_RECHECK_DAYS:-7}"
+      AQUEST_POOL_WEAK_RECHECK_DAYS: "${AQUEST_POOL_WEAK_RECHECK_DAYS:-7}"
+      AQUEST_POOL_BOTTOM_RECHECK_PERCENT: "${AQUEST_POOL_BOTTOM_RECHECK_PERCENT:-10}"
+      AQUEST_POOL_BOTTOM_RECHECK_DAYS: "${AQUEST_POOL_BOTTOM_RECHECK_DAYS:-7}"
+      AQUEST_DISCOVERY_WORKERS: "${AQUEST_DISCOVERY_WORKERS:-auto}"
+      AQUEST_DISCOVERY_MEMORY_BUDGET_MB: "${AQUEST_DISCOVERY_MEMORY_BUDGET_MB:-auto}"
+      AQUEST_STRATEGY_WORKER_TOKEN_FILE: /data/market/.strategy-worker-token
+      AQUEST_STRATEGY_WORKER_TOKEN_AUTOGENERATE: "1"
+    volumes:
+      - aquest-data:/data/market
+      - aquest-postgres-credentials:/run/aquest-db:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["sh", "-ec", "python /app/scripts/init_postgres_runtime.py && exec supervisord -c /etc/supervisor/conf.d/supervisord.conf"]
+    expose:
+      - "8123"
+      - "8080"
+    ports:
+      - "127.0.0.1:${API_PORT:-8123}:8123"
+      # 8080 是容器内 nginx（前端静态 + /api 反代）；uvicorn 的 8123 只供本机直连 API。
+      - "127.0.0.1:${WEB_PORT:-5173}:8080"
+    mem_limit: "${STRATEGY_WORKER_MEMORY_LIMIT:-0}"
+    restart: unless-stopped
+
+  strategy-worker:
+    image: ${AQUEST_IMAGE:?请设置 AQUEST_IMAGE 为已发布的镜像标签}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 构建期 PyPI 源，只在重建镜像时用；不设就走官方源。见 Dockerfile。
+        PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.org/simple}"
+    env_file:
+      - path: .env.postgres
+        required: false
+    environment:
+      PYTHONUNBUFFERED: "1"
+      AQUEST_DATA_DIR: /data/market
+      AQUEST_POSTGRES_PASSWORD_FILE: /run/aquest-db/password
+      AQUEST_DISCOVERY_WORKERS: "${AQUEST_DISCOVERY_WORKERS:-auto}"
+      AQUEST_DISCOVERY_MEMORY_BUDGET_MB: "${AQUEST_DISCOVERY_MEMORY_BUDGET_MB:-auto}"
+      # 重研触发周期：与 backend 的同名变量保持一致，任务与预估才看到同一套设置。
+      AQUEST_POOL_NO_STRATEGY_RECHECK_DAYS: "${AQUEST_POOL_NO_STRATEGY_RECHECK_DAYS:-7}"
+      AQUEST_POOL_WEAK_RECHECK_DAYS: "${AQUEST_POOL_WEAK_RECHECK_DAYS:-7}"
+      AQUEST_POOL_BOTTOM_RECHECK_PERCENT: "${AQUEST_POOL_BOTTOM_RECHECK_PERCENT:-10}"
+      AQUEST_POOL_BOTTOM_RECHECK_DAYS: "${AQUEST_POOL_BOTTOM_RECHECK_DAYS:-7}"
+      AQUEST_STRATEGY_POOL_MAX_WORKERS: "${AQUEST_STRATEGY_POOL_MAX_WORKERS:-auto}"
+      OPENBLAS_NUM_THREADS: "${OPENBLAS_NUM_THREADS:-1}"
+      OMP_NUM_THREADS: "${OMP_NUM_THREADS:-1}"
+      MKL_NUM_THREADS: "${MKL_NUM_THREADS:-1}"
+      NUMEXPR_MAX_THREADS: "${NUMEXPR_MAX_THREADS:-1}"
+      AQUEST_STRATEGY_WORKER_API_URL: http://backend:8123
+      AQUEST_STRATEGY_WORKER_TOKEN_FILE: /data/market/.strategy-worker-token
+    volumes:
+      - aquest-data:/data/market
+      - aquest-postgres-credentials:/run/aquest-db:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    command: ["python", "-m", "aquest.strategy_discovery.worker"]
+    mem_limit: "${STRATEGY_WORKER_MEMORY_LIMIT:-0}"
+    restart: unless-stopped
+
+volumes:
+  aquest-data:
+  aquest-postgres:
+  aquest-postgres-credentials:

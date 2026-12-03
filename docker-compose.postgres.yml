@@ -1,0 +1,2 @@
+# Compatibility with deployments that still pass the former overlay.
+services: {}
